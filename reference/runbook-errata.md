@@ -719,6 +719,56 @@ token by exact schema name and no longer needs the owners alive.
 as the personas with the lab password, so nothing was left to sign in with. Keep it in
 `setup/lab-secrets.local.json` or `HALCOURT_LAB_PASSWORD` (Phase 0b step 5).
 
+### Teardown · SharePoint lags the group deletion, and the old messages hid it
+
+Found tearing down 23 estates on 2026-12-10. Every other part of Phase 9 came out clean. SharePoint didn't,
+and the script's own output said it had.
+
+**(a) Group sites outlive their deleted group.** `99_teardown.ps1` deletes and purges the M365 group behind
+`HR-Benefits-<estate>` and `Claims-Knowledge-<estate>`, then retries `Remove-PnPTenantSite` for 5 minutes. For
+13 of the 46 sites SharePoint still refused at the end: *"This site belongs to a Microsoft 365 group. To
+delete the site, you must delete the group"*, though Graph no longer had the group, even in
+`deletedItems`. The script then printed `could not remove <site>` and, on the next line,
+`purged <site> (URL reusable)`. The purge call returns without error when there's nothing in the recycle
+bin, and the old code took that as success. A check straight after showed both sites still **Active**.
+Within the hour SharePoint caught up and moved all 13 to the recycle bin by itself, where nothing purged
+them. Left there, each holds its URL, and the next build of that estate lands on `<site>9`.
+
+**(b) Attendee OneDrives can't be deleted once the account is purged.** Phase 9 step 2
+(`07_provision_lab_users.ps1 -Destroy`) deletes and purges the attendee accounts. Step 6 then finds their
+OneDrives (`student01_<estate>_<tenant>_onmicrosoft_com`) and calls `Remove-PnPTenantSite` on them with
+`-ErrorAction SilentlyContinue`, so it printed `removed` for each. Not one was removed. SharePoint's real
+answer is *"UPN for <id> not resolved to a valid value"*: it won't delete a OneDrive whose owner is gone.
+Nine attendees had a OneDrive, and all nine are still there. The persona OneDrives were fine, because step 6
+removes them before it deletes the personas.
+
+**(c) `HR-Leadership-<estate>` sites were never purged.** `-RemovePersonas` deletes every `*-<estate>` group,
+and `HR-Leadership-<estate>` is an M365 group with a site. Nothing removed or purged that site, so it sat
+Active until SharePoint caught up, then in the recycle bin. All 23 were left behind.
+
+**Fix.**
+
+- `setup/scripts/_sharepoint.ps1` (new) removes a site or OneDrive, purges it, then reads back its state:
+  `gone`, `active` or `recycled`, with SharePoint's refusal as the reason. 99 reports what it gets back. A
+  site still tied to its group gets a warning with the purge command to run once SharePoint catches up.
+- `07_provision_lab_users.ps1 -Destroy` removes each attendee's OneDrive **before** it deletes the account.
+  It refuses to start without the Phase 4 PnP app (the variables, or `setup/pnp-app.local.{json,pfx}`), so
+  RUNBOOK Phase 9 now sets those up under *Before you start*.
+- `99_teardown.ps1 -RemovePersonas` removes and purges the `HR-Leadership-<estate>` site with the other two.
+
+**Cleaning up a tenant that already has these.** Purge what's in the recycle bin, and remove any group site
+that's no longer tied to its group. With the PnP app connected to the admin site:
+
+```powershell
+$rx = '[-_]<estate>(_|$)'
+Get-PnPTenantDeletedSite -IncludePersonalSite | ? Url -match $rx | % { Remove-PnPTenantDeletedSite -Identity $_.Url -Force }
+Get-PnPTenantSite | ? Url -match $rx | % { Remove-PnPTenantSite -Url $_.Url -Force }   # then purge again
+```
+
+An orphaned OneDrive can't be removed this way. SharePoint deletes it after the tenant's OneDrive
+retention period (30 days by default). It doesn't block a rebuild, because a new `student01` gets a
+suffixed URL, but until then it keeps the old attendee's files.
+
 ### Phase 5 · a brand-new Dataverse environment is flaky
 
 A freshly provisioned Dataverse environment fails metadata writes transiently while it warms up:
