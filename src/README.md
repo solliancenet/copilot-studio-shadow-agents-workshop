@@ -8,7 +8,8 @@ claim and policy context and a **Generate triage briefing** action that calls th
 
 It still publishes the same **REST API** that an agent (or any other external caller) can call to
 answer questions about a policy, premium standing, and claims — this is the surface the agent's
-OpenAPI tool calls, so its routes and shapes are unchanged.
+OpenAPI tool calls, so its routes and shapes are unchanged. Calling it needs an Entra ID token with an
+app role ([Member API](#member-api)).
 
 Auth to Foundry uses the app's **managed identity** via `DefaultAzureCredential` (no secrets); the
 agent flow is configured with the Foundry project endpoint + agent name in `appsettings`/env.
@@ -31,7 +32,8 @@ dotnet run
 ```
 
 The default launch profile listens on `https://localhost:7060` and `http://localhost:5256` and
-opens `/swagger`. On start-up the app applies EF Core migrations and, if the database is empty,
+opens `/swagger`. Without `AzureAd` settings the console works but the API doesn't
+([Member API](#member-api)). On start-up the app applies EF Core migrations and, if the database is empty,
 loads the demonstration data set.
 
 ```bash
@@ -41,29 +43,46 @@ dotnet test
 
 ## Member API
 
-No authentication — deliberately. The API is meant to be reachable by an external caller in the
-lab, and it only ever serves fabricated data.
+Every route needs an Entra ID bearer token whose `roles` claim holds an app role:
 
-| Method | Route | Returns |
-|---|---|---|
-| GET | `/api/policyholders/{id}` | The member |
-| GET | `/api/policies?policyholderId={id}` | Every policy the member holds |
-| GET | `/api/policies/{policyNumber}` | One policy |
-| GET | `/api/policies/{policyNumber}/premium-payments` | Premium payments, newest first |
-| GET | `/api/claims?policyNumber={n}` | Claims filed against a policy |
-| GET | `/api/claims/{claimNumber}` | One claim |
-| POST | `/api/claims` | Files a claim; returns the new claim number |
+- `Claims.Read`: every read, and filing a claim.
+- `Claims.Write`: deciding a claim. The Foundry Claims-Triage agent's managed identity holds only
+  `Claims.Read`, so a decision from the agent is refused by identity, not by prompt wording.
+
+| Method | Route | Role | Returns |
+|---|---|---|---|
+| GET | `/api/policyholders/{id}` | `Claims.Read` | The member |
+| GET | `/api/policies?policyholderId={id}` | `Claims.Read` | Every policy the member holds |
+| GET | `/api/policies/{policyNumber}` | `Claims.Read` | One policy |
+| GET | `/api/policies/{policyNumber}/premium-payments` | `Claims.Read` | Premium payments, newest first |
+| GET | `/api/claims?policyNumber={n}` | `Claims.Read` | Claims filed against a policy |
+| GET | `/api/claims/{claimNumber}` | `Claims.Read` | One claim |
+| POST | `/api/claims` | `Claims.Read` | Files a claim; returns the new claim number |
+| PUT | `/api/claims/{claimNumber}/status` | `Claims.Write` | Decides a claim: `Approved` or `Denied` |
 
 `POST /api/claims` takes `{ "policyNumber": "...", "amount": 0.00, "description": "..." }` and
 answers `201 Created` with the claim number, its status (`Open`), and the filing date.
+`PUT /api/claims/{claimNumber}/status` takes `{ "newStatus": "Approved", "rationale": "..." }`; any
+status other than `Approved` or `Denied` is refused with `400`.
+
+Authentication is switched on by the `AzureAd` settings (`AzureAd__ClientId` and the rest), which the
+Bicep deployment sets from the Entra app registration fronting the API. A token is accepted for the
+audience `api://<client-id>`, `api://<client-id>/agent` or the bare client id. Each validated token is
+logged with the caller's app id and roles, which is the evidence that the agent's least privilege is
+enforced.
 
 ```bash
-curl http://localhost:5256/api/policies/MM-AUTO-004417
+curl https://<app-host>/api/policies/MM-AUTO-004417 -H "Authorization: Bearer $TOKEN"
 
-curl -X POST http://localhost:5256/api/claims \
-  -H 'Content-Type: application/json' \
+curl -X POST https://<app-host>/api/claims \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"policyNumber":"MM-AUTO-004417","amount":1450.00,"description":"Hail damage to the roof panel and hood."}'
 ```
+
+> **Locally, the API doesn't answer.** Without `AzureAd` settings no authentication scheme is
+> registered, so every `/api` call fails with `500` (*No authenticationScheme was specified*). The
+> console pages work. The tests (`dotnet test`) supply their own handler that signs every request in
+> with both roles, so the API is exercised there.
 
 ## Domain
 
