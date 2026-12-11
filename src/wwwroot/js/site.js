@@ -13,9 +13,13 @@
       btn.dataset.mmOriginal = btn.innerHTML;
       btn.disabled = true;
       btn.setAttribute("aria-busy", "true");
-      btn.innerHTML =
-        '<span class="mm-spinner" aria-hidden="true"></span>' +
-        '<span>' + busyLabel + '</span>';
+      // Build the label as text, never HTML, so a label can't inject markup.
+      var spinner = document.createElement("span");
+      spinner.className = "mm-spinner";
+      spinner.setAttribute("aria-hidden", "true");
+      var label = document.createElement("span");
+      label.textContent = busyLabel;
+      btn.replaceChildren(spinner, label);
     });
   });
 
