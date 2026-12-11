@@ -769,6 +769,36 @@ An orphaned OneDrive can't be removed this way. SharePoint deletes it after the 
 retention period (30 days by default). It doesn't block a rebuild, because a new `student01` gets a
 suffixed URL, but until then it keeps the old attendee's files.
 
+### Teardown · a OneDrive delete outlasts the script, and its purge then silently does nothing
+
+Found tearing down `db` on 2026-12-11, the first full run of the fixes in the entry above. The three group
+sites came out clean. `dev.kim`'s OneDrive didn't.
+
+**Evidence.**
+
+- `Remove-PnPTenantSite` returned without error, but the OneDrive was still active after the 60 seconds the
+  helper allowed. 99 warned, didn't purge it, and went on to delete and purge `dev.kim`. The OneDrive's
+  recycle-bin `DeletionTime` is 35 seconds after the script ended.
+- Soon after the recycle bin listed it, `Get-PnPTenantSite -Identity` still returned it. The helper asked
+  that first, so it read a finished delete as `active`.
+- `Remove-PnPTenantDeletedSite` then returned in a second, without error, and changed nothing: still in the
+  bin 16 minutes later, with 92 days left. A `dev_kim` OneDrive from a September teardown was there too.
+
+**Likely cause, not proven.** The purge needs the owner's account, as the delete does (*"UPN for <id> not
+resolved"*, above), but fails silently. The persona OneDrives of the 23 estates torn down the day before were
+purged while their owners existed, and none is in the bin.
+
+**Fix.**
+
+- `_sharepoint.ps1` gives a OneDrive 10 minutes to delete, asks the recycle bin before the active sites, and
+  always gives a reason when something is left.
+- `07_provision_lab_users.ps1 -Destroy` and `99_teardown.ps1 -RemovePersonas` **keep the account** of any
+  OneDrive that isn't gone, and name it in a `KEPT` warning. Re-run the same command in an hour: it finishes
+  the OneDrive, then deletes the account. 99 now looks in the recycle bin too, so the re-run finds it.
+
+**If the owner is already purged,** nothing here removes the OneDrive. Leave it to expire from the recycle bin
+(`DaysRemaining` on `Get-PnPTenantDeletedSite -IncludePersonalSite`).
+
 ### Phase 5 · a brand-new Dataverse environment is flaky
 
 A freshly provisioned Dataverse environment fails metadata writes transiently while it warms up:

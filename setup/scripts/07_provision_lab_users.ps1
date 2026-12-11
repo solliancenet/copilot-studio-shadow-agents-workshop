@@ -270,14 +270,19 @@ if ($Destroy) {
     if ($answer -ne $Estate) { Write-Host 'Aborted - nothing was removed.'; return }
   }
 
-  # The attendees' OneDrives go first, while their owners still exist (connected above).
+  # The attendees' OneDrives go first, while their owners still exist (connected above). An owner whose OneDrive
+  # isn't gone is kept, so a re-run can finish it.
+  $kept = @()
   foreach ($u in $found) {
-    $r = Remove-LabSite (Get-LabOneDriveUrl $u.userPrincipalName)
-    if ($r.State -ne 'gone') { Write-Warning "  $($u.userPrincipalName): OneDrive still $($r.State) - $($r.Reason)" }
+    $r = Remove-LabOneDrive (Get-LabOneDriveUrl $u.userPrincipalName)
+    if ($r.State -ne 'gone') {
+      Write-Warning "  $($u.userPrincipalName): OneDrive still $($r.State) - $($r.Reason)"
+      $kept += $u.userPrincipalName
+    }
   }
 
   $err = $null
-  foreach ($u in $found) {
+  foreach ($u in ($found | Where-Object { $_.userPrincipalName -notin $kept })) {
     # Deleting only SOFT-deletes: the account sits in directory/deletedItems for 30 days and keeps its UPN
     # and mailNickname reserved, so the next delivery's student01 would collide. Purge it too (see the same
     # lesson in 99_teardown.ps1).
@@ -309,7 +314,11 @@ if ($Destroy) {
       Write-Host "  removed group $LabGroup$(if ($err) { ' (soft-deleted; purge by hand)' } else { ' (purged)' })"
     }
   }
-  Write-Host "`nDone. Licenses the accounts held are returned to the tenant pool."
+  if ($kept) {
+    Write-Warning "KEPT $($kept.Count) account(s), because their OneDrives aren't gone yet: $($kept -join ', ')."
+    Write-Warning "  They can still sign in. Re-run this command in an hour; it removes the OneDrives, then the accounts."
+  }
+  Write-Host "`nDone. Licenses the deleted accounts held are returned to the tenant pool."
   return
 }
 

@@ -28,43 +28,54 @@ function Connect-LabPnpAdmin([string]$DomainSuffix, [string]$ClientId, [string]$
   catch { Write-Warning "PnP sign-in failed: $("$($_.Exception.Message)".Split([char]10)[0])"; $false }
 }
 
-# Where a site is now: 'active', 'recycled' (in the tenant recycle bin, which still reserves the URL) or 'gone'.
+# Where a site is now: 'recycled' (in the tenant recycle bin, which still reserves the URL), 'active' or 'gone'.
+# Ask the recycle bin FIRST: for a while after a delete, Get-PnPTenantSite can still return a site that is
+# already in the bin, and checking it first reports a finished delete as 'active'.
 function Get-LabSiteState([string]$Url) {
-  if (Get-PnPTenantSite -Identity $Url -ErrorAction SilentlyContinue) { return 'active' }
   if (Get-PnPTenantDeletedSite -Identity $Url -IncludePersonalSite -ErrorAction SilentlyContinue) { return 'recycled' }
+  if (Get-PnPTenantSite -Identity $Url -ErrorAction SilentlyContinue) { return 'active' }
   'gone'
 }
 
-function Wait-LabSiteLeaves([string]$Url, [string]$State, [int]$Seconds = 60) {
+function Wait-LabSiteLeaves([string]$Url, [string]$State, [int]$Seconds) {
   $until = (Get-Date).AddSeconds($Seconds)
   while (($now = Get-LabSiteState $Url) -eq $State -and (Get-Date) -lt $until) { Start-Sleep -Seconds 5 }
   $now
 }
 
 # Delete a site or OneDrive, purge it from the recycle bin, then read back its state. If the delete is refused,
-# it retries for -RetryMinutes. Returns [pscustomobject]@{ State = 'gone'|'active'|'recycled'; Reason }, where
-# Reason is SharePoint's last refusal whenever State isn't 'gone'.
-function Remove-LabSite([string]$Url, [int]$RetryMinutes = 0) {
+# it retries for -RetryMinutes. An accepted delete gets -SettleSeconds to take effect: a OneDrive can need
+# minutes. Returns [pscustomobject]@{ State = 'gone'|'active'|'recycled'; Reason }, where Reason is always set
+# when State isn't 'gone'.
+function Remove-LabSite([string]$Url, [int]$RetryMinutes = 0, [int]$SettleSeconds = 60) {
   $reason = $null
   $deadline = (Get-Date).AddMinutes($RetryMinutes)
   while ((Get-LabSiteState $Url) -eq 'active') {
     try {
       Remove-PnPTenantSite -Url $Url -Force -ErrorAction Stop
-      if ((Wait-LabSiteLeaves $Url 'active') -ne 'active') { $reason = $null; break }
-      $reason = 'Remove-PnPTenantSite returned without error, but the site is still active'
+      if ((Wait-LabSiteLeaves $Url 'active' $SettleSeconds) -ne 'active') { $reason = $null; break }
+      $reason = "Remove-PnPTenantSite returned without error, but the site is still active after $SettleSeconds seconds"
     }
     catch { $reason = "$($_.Exception.Message)".Split([char]10)[0] }
     if ((Get-Date) -ge $deadline) { break }
     Start-Sleep -Seconds 20
   }
   if ((Get-LabSiteState $Url) -eq 'recycled') {
-    try { Remove-PnPTenantDeletedSite -Identity $Url -Force -ErrorAction Stop; $reason = $null }
+    try {
+      Remove-PnPTenantDeletedSite -Identity $Url -Force -ErrorAction Stop
+      $reason = 'Remove-PnPTenantDeletedSite returned without error, but the site is still in the recycle bin'
+    }
     catch { $reason = "$($_.Exception.Message)".Split([char]10)[0] }
-    $null = Wait-LabSiteLeaves $Url 'recycled'
+    $null = Wait-LabSiteLeaves $Url 'recycled' 120
   }
   $state = Get-LabSiteState $Url
-  [pscustomobject]@{ State = $state; Reason = $(if ($state -ne 'gone') { $reason }) }
+  [pscustomobject]@{ State = $state; Reason = $(if ($state -ne 'gone') { if ($reason) { $reason } else { 'SharePoint gave no reason' } }) }
 }
+
+# A OneDrive, removed while its owner still exists. It gets 10 minutes to leave 'active'. If State isn't 'gone',
+# the caller must KEEP the owner's account: SharePoint refuses to delete an active OneDrive whose owner is
+# purged, and purging one from the recycle bin has then silently done nothing (errata, Phase 9 teardown).
+function Remove-LabOneDrive([string]$Url) { Remove-LabSite $Url -SettleSeconds 600 }
 
 # A OneDrive's URL: https://<tenant>-my.sharepoint.com/personal/<upn, with '.' and '@' as '_'>.
 function Get-LabOneDriveUrl([string]$Upn) {
