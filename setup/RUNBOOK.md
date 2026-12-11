@@ -1127,6 +1127,14 @@ Before you start:
   login goes to the wrong profile and the script then fails with `TokenIssuedBeforeRevocationTimestamp`.
 - The lab password is set ([Phase 0b](#phase-0b--choose-your-estate-id) step 5: `setup/lab-secrets.local.json`
   or `HALCOURT_LAB_PASSWORD`). Step 6 signs in as the estate's personas.
+- The Phase 4 PnP app can sign in. Steps 2 and 6 use it to delete OneDrives and SharePoint sites, and step 2
+  refuses to start without it. Export its three variables, or keep `setup/pnp-app.local.json` and
+  `setup/pnp-app.local.pfx` (the scripts read those when the variables aren't set):
+
+  ```bash
+  export ENTRAID_APP_ID=$(az ad app list --display-name "Halcourt PnP" --query "[0].appId" -o tsv)
+  export HALCOURT_PNP_CERT_PFX=setup/pnp.local.pfx HALCOURT_PNP_CERT_PW=<cert-pw>
+  ```
 
 1. **Take back the attendees' Purview role.** Before step 2, while the accounts still exist: the script
    matches role-group members by display name. It needs one admin device-code approval.
@@ -1138,8 +1146,9 @@ Before you start:
    - Several estates? One approval covers them all, for example
      `07c_provision_purview_roles.ps1 -Estates prd,stg -Remove`.
 
-2. **Delete the attendee accounts and their handout.** The script deletes and purges the accounts
-   ([ADR-0026](../reference/adr/0026-attendee-teardown-purges.md)).
+2. **Delete the attendee accounts and their handout.** The script removes each attendee's OneDrive, then
+   deletes and purges the accounts ([ADR-0026](../reference/adr/0026-attendee-teardown-purges.md)). The
+   OneDrives go first because SharePoint refuses to delete one whose owner is already purged.
 
    ```bash
    pwsh setup/scripts/07_provision_lab_users.ps1 -Destroy
@@ -1180,8 +1189,6 @@ Before you start:
    `*-<estate>` group.
 
    ```bash
-   export ENTRAID_APP_ID=$(az ad app list --display-name "Halcourt PnP" --query "[0].appId" -o tsv)
-   export HALCOURT_PNP_CERT_PFX=setup/pnp.local.pfx HALCOURT_PNP_CERT_PW=<cert-pw>
    pwsh setup/scripts/99_teardown.ps1 -RemovePersonas
    ```
 
@@ -1194,6 +1201,10 @@ Before you start:
      It tries the owners for an agent the admin cannot see or could not delete; the fallback is the PPAC System
      Administrator route in
      [the errata](../reference/runbook-errata.md#teardown--delete-the-default-environment-agents-or-the-next-build-cannot-recreate-them).
+   - It reads back every site it removes. A warning that a site is "still ACTIVE" means SharePoint hasn't
+     caught up with the group deletion yet. Within the hour it moves the site to the recycle bin by itself;
+     purge it there with the command the warning prints, or the next build lands on `<site>9`
+     ([the errata](../reference/runbook-errata.md#teardown--sharepoint-lags-the-group-deletion-and-the-old-messages-hid-it)).
    - Environments delete in the background, over a few minutes.
    - It keeps Phase 0 (the tenant and the Conditional Access baseline), the default environment, the
      shared Azure deployment and the other shared pieces.
@@ -1223,6 +1234,7 @@ tenant-wide grants — are retired separately: [retiring-shared-resources.md](..
 | `scripts/_access_model.ps1` | The attendee access model: directory roles, groups, every Dataverse privilege and the step it serves |
 | `scripts/_auth.ps1` | Graph sign-in reuse: the az token when it covers the scopes, else device code |
 | `scripts/_labapp.ps1` | The kit's app-only identity (`halcourt-lab-compliance`), for 03c and 07 |
+| `scripts/_sharepoint.ps1` | Teardown helpers: the PnP app's app-only sign-in, and site/OneDrive removal that reads back what SharePoint did |
 | `scripts/01_provision_entra.ps1` | Personas, groups, `svc-claims`, shared mailbox |
 | `scripts/02_provision_environments_dlp.ps1` | Environments, Managed Prod, prod DLP |
 | `scripts/02b_provision_billing.ps1` | Copilot Studio PAYG billing plan; links Prod + Claims-Test |

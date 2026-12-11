@@ -248,13 +248,32 @@ if ($Destroy) {
   $groupId = Get-LabGroupId
   if (-not $found -and -not $groupId) { Write-Host "Nothing to remove for estate '$Estate'."; return }
 
+  # Each attendee's OneDrive has to go BEFORE the account. Once an account is purged, SharePoint refuses to
+  # delete its OneDrive ("UPN for <id> not resolved to a valid value"), so it sits there, with the attendee's
+  # files, until the retention period runs out. 99_teardown.ps1 used to find these and fail on every one. So
+  # confirm the PnP app can sign in now, before anything is removed.
+  if ($found) {
+    . (Join-Path $PSScriptRoot '_sharepoint.ps1')
+    if (-not (Connect-LabPnpAdmin $DomainSuffix)) {
+      throw ("The attendees' OneDrives must be removed before their accounts, and that needs the Phase 4 PnP app. " +
+             "Export ENTRAID_APP_ID, HALCOURT_PNP_CERT_PFX and HALCOURT_PNP_CERT_PW, or keep setup/pnp-app.local.{json,pfx}, " +
+             "then re-run. Nothing was removed.")
+    }
+  }
+
   Write-Host "`nAbout to remove, for estate '$Estate':"
-  Write-Host "  $($found.Count) attendee account(s), deleted and purged"
+  Write-Host "  $($found.Count) attendee account(s), deleted and purged, each with its OneDrive"
   $found | Sort-Object userPrincipalName | ForEach-Object { Write-Host "    $($_.userPrincipalName)" }
   if ($groupId) { Write-Host "  the group $LabGroup, and its exclusion from $CaPolicyName" }
   if (-not $Force) {
     $answer = Read-Host "`nType the estate id ('$Estate') to confirm"
     if ($answer -ne $Estate) { Write-Host 'Aborted - nothing was removed.'; return }
+  }
+
+  # The attendees' OneDrives go first, while their owners still exist (connected above).
+  foreach ($u in $found) {
+    $r = Remove-LabSite (Get-LabOneDriveUrl $u.userPrincipalName)
+    if ($r.State -ne 'gone') { Write-Warning "  $($u.userPrincipalName): OneDrive still $($r.State) - $($r.Reason)" }
   }
 
   $err = $null

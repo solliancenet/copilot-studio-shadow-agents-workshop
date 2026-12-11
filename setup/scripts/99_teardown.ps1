@@ -21,15 +21,16 @@ param(
   [string]$TenantId,
   [string]$DomainSuffix,
   [string]$LabPassword,                                 # default: Get-LabPassword (_estate.ps1), only when signing in as a persona
-  [string]$PnpClientId = $env:ENTRAID_APP_ID,          # Phase 4 PnP app (for SharePoint site removal)
-  [string]$PnpCertPfx  = $env:HALCOURT_PNP_CERT_PFX,   # app-only cert; omit to skip site removal
-  [string]$PnpCertPw   = $env:HALCOURT_PNP_CERT_PW,
+  [string]$PnpClientId,                                 # Phase 4 PnP app (SharePoint sites + OneDrives). Default:
+  [string]$PnpCertPfx,                                  #   ENTRAID_APP_ID / HALCOURT_PNP_CERT_PFX / HALCOURT_PNP_CERT_PW,
+  [string]$PnpCertPw,                                   #   then setup/pnp-app.local.{json,pfx} (_sharepoint.ps1)
   [switch]$RemovePersonas,
   [switch]$RemoveShared,
   [switch]$Force                                        # skip the type-the-estate-id confirmation
 )
 $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot '_estate.ps1')
+. (Join-Path $PSScriptRoot '_sharepoint.ps1')
 $Estate = Resolve-Estate $Estate
 $AzClient = '04b07795-8ddb-461a-bbee-02f9e1bf7b46'
 if (-not $TenantId)     { $TenantId = az account show --query tenantId -o tsv }
@@ -45,11 +46,14 @@ if ($LASTEXITCODE -ne 0 -or -not $TenantId -or -not $DomainSuffix) {
   throw "The az sign-in is unusable (no Graph token, tenant or domain). az said: $azErr (az profile: $env:AZURE_CONFIG_DIR). This can also be a transient network error, so re-running may be enough; otherwise sign in again, then re-run: az logout; az login --use-device-code --allow-no-subscriptions"
 }
 $estateEnvNames = 'Halcourt-Prod','Claims-Test','Maker-Sandbox' | ForEach-Object { Get-EstateName $_ $Estate }
+# Every group-connected site the estate owns. HR-Leadership is the label's M365 group (03c), and it has a site
+# too. Like the other groups, it is only deleted with -RemovePersonas.
+$siteSlugs = @('HR-Benefits','Claims-Knowledge') + @(if ($RemovePersonas) { 'HR-Leadership' }) | ForEach-Object { Get-EstateName $_ $Estate }
 function Get-Upn([string]$Alias) { "$(Get-EstateAlias $Alias $Estate)@$DomainSuffix" }
 Write-SignInBanner
 Write-Host "`nTearing down estate '$Estate' on $DomainSuffix. This will delete:"
 Write-Host "  - the estate's agents, the auto-approve flow and connections in the shared default environment"
-Write-Host "  - SharePoint sites $(@('HR-Benefits','Claims-Knowledge' | ForEach-Object { Get-EstateName $_ $Estate }) -join ', ') and the maker OneDrives"
+Write-Host "  - SharePoint sites $($siteSlugs -join ', ') and the maker OneDrives"
 Write-Host "  - environments $($estateEnvNames -join ', ') and the DLP policy $(Get-EstateName 'Halcourt-Prod-DLP' $Estate)"
 if ($RemovePersonas) { Write-Host "  - the personas (*.$Estate@$DomainSuffix) and every group named *-$Estate" }
 if ($RemoveShared)   { Write-Host "  - SHARED, every estate in the tenant: the Halcourt-Copilot-Authors group and the Halcourt PnP app" }
@@ -195,22 +199,15 @@ if ($defaultEnv) {
 }
 
 # --- 2) SharePoint sites (+ recycle-bin purge) via the PnP app-only cert --------------------------------
-$tenantName = $DomainSuffix.Split('.')[0]
-$siteSlugs = 'HR-Benefits','Claims-Knowledge' | ForEach-Object { Get-EstateName $_ $Estate }
-if ($PnpClientId -and $PnpCertPfx -and (Test-Path $PnpCertPfx)) {
+if (Connect-LabPnpAdmin $DomainSuffix $PnpClientId $PnpCertPfx $PnpCertPw) {
+  $tenantName = $DomainSuffix.Split('.')[0]
   Write-Host "Removing SharePoint sites $($siteSlugs -join ', ') (and purging them so the URLs are reusable)..."
-  $certpw = if ($PnpCertPw) { ConvertTo-SecureString $PnpCertPw -AsPlainText -Force } else { $null }
-  $ca = @{ ClientId = $PnpClientId; Tenant = $DomainSuffix; CertificatePath = $PnpCertPfx; WarningAction = 'SilentlyContinue' }
-  if ($certpw) { $ca.CertificatePassword = $certpw }
-  Connect-PnPOnline -Url "https://$tenantName-admin.sharepoint.com" @ca
 
-  # These are GROUP-connected team sites, so deleting the site is really deleting its M365 group - the group
-  # owns the site and re-creates/keeps it otherwise. Remove-PnPTenantSite on its own reports success and
-  # leaves the site Active, which is why this used to print "removed" over a site that was still there.
-  # Order matters: delete the group, wait for the cascade to put the site in the recycle bin, THEN purge it.
-  # Skipping the purge leaves the URL reserved, and the next build silently lands on '<alias>9'.
+  # These are GROUP-connected team sites, so deleting the site really means deleting its M365 group: the group
+  # owns the site and keeps it, or re-creates it. On its own, Remove-PnPTenantSite reports success and leaves
+  # the site Active. Order matters: delete the group, then remove the site, then purge it. Skip the purge and
+  # the URL stays reserved, and the next build silently lands on '<alias>9'.
   foreach ($slug in $siteSlugs) {
-    $full = "https://$tenantName.sharepoint.com/sites/$slug"
     $gid = az rest --method GET --url "https://graph.microsoft.com/v1.0/groups?`$filter=mailNickname eq '$slug'&`$select=id" --query 'value[0].id' -o tsv 2>$null
     if ($gid) {
       az rest --method DELETE --url "https://graph.microsoft.com/v1.0/groups/$gid" -o none 2>$null
@@ -219,39 +216,48 @@ if ($PnpClientId -and $PnpCertPfx -and (Test-Path $PnpCertPfx)) {
     }
   }
 
-  # Deleting the group does NOT promptly delete the site - waiting for that cascade can take hours. What
-  # does work: once the group is gone the site is ORPHANED, and Remove-PnPTenantSite then succeeds straight
-  # away. It can still refuse for a short while until the group deletion propagates, so retry briefly.
-  # Finally purge, or the URL stays reserved and the next build silently lands on '<alias>9'.
+  # Once the group is gone the site is ORPHANED, and Remove-PnPTenantSite usually succeeds within a few
+  # minutes. Not always: in the 2026-12-10 teardown, 13 of 46 sites were still tied to their deleted group
+  # ("This site belongs to a Microsoft 365 group") after 5 minutes. SharePoint caught up within the hour and
+  # moved them to the recycle bin by itself, but nothing purges them there. So report what is left, and how
+  # to finish it.
   foreach ($slug in $siteSlugs) {
     $full = "https://$tenantName.sharepoint.com/sites/$slug"
-    $deadline = (Get-Date).AddMinutes(5)
-    $removed = $false
-    while (-not $removed -and (Get-Date) -lt $deadline) {
-      if (-not (Get-PnPTenantSite -Identity $full -ErrorAction SilentlyContinue)) { $removed = $true; break }
-      try { Remove-PnPTenantSite -Url $full -Force -ErrorAction Stop; $removed = $true }
-      catch { Start-Sleep -Seconds 20 }
+    $r = Remove-LabSite $full -RetryMinutes 5
+    switch ($r.State) {
+      'gone'     { Write-Host "  removed and purged $slug (URL reusable)" }
+      'active'   { Write-Warning "  $slug is still ACTIVE: $($r.Reason)"
+                   Write-Warning "    SharePoint hasn't caught up with the group deletion yet (allow an hour). It then moves the site to the recycle bin by itself. Purge it there, or the next build lands on '${slug}9': Remove-PnPTenantDeletedSite -Identity $full -Force" }
+      'recycled' { Write-Warning "  $slug is deleted but NOT purged ($($r.Reason)); the next build may land on '${slug}9'. Purge by hand: Remove-PnPTenantDeletedSite -Identity $full -Force" }
     }
-    if ($removed) { Write-Host "  removed $slug" } else { Write-Warning "  could not remove $slug - remove and purge it by hand." }
-    try { Remove-PnPTenantDeletedSite -Identity $full -Force -ErrorAction Stop; Write-Host "  purged $slug (URL reusable)" }
-    catch { Write-Warning "  $slug is not purged - the next build may land on '${slug}9'. Purge by hand: Remove-PnPTenantDeletedSite -Identity $full -Force" }
   }
 
-  # Maker OneDrives. These do NOT go away with the personas or the environments, so without this a
-  # "greenfield" rebuild silently inherits the old personal sites and their seeded contents - which is
-  # exactly why Phase 4b once reported "already online" against a site provisioned days earlier. Purge as
-  # well as delete, or a re-provision lands on a suffixed URL (..._onmicrosoft_com1) while the original sits
-  # in the recycle bin. Personal-site URLs carry the estate id (dev_kim_<estate>_<tenant>_onmicrosoft_com).
+  # Maker OneDrives. These do NOT go away with the personas or the environments. Without this, a
+  # "greenfield" rebuild silently inherits the old personal sites and what was seeded in them; that's why
+  # Phase 4b once reported "already online" against a site provisioned days earlier. Purge as well as delete,
+  # or a re-provision lands on a suffixed URL (..._onmicrosoft_com1) while the original sits in the recycle
+  # bin. Personal-site URLs carry the estate id (dev_kim_<estate>_<tenant>_onmicrosoft_com).
+  # This must run while each owner account still EXISTS. SharePoint refuses the OneDrive of a purged user
+  # ("UPN for <id> not resolved to a valid value"), so the personas are deleted below, after this step.
+  # Attendee OneDrives go in 07_provision_lab_users.ps1 -Destroy (Phase 9 step 2), before those accounts are
+  # deleted.
   Write-Host "Removing this estate's maker OneDrives..."
   $mySites = @(Get-PnPTenantSite -IncludeOneDriveSites -Filter "Url -like '-my.sharepoint.com/personal/'" -ErrorAction SilentlyContinue |
                Where-Object { $_.Url -match "_$([regex]::Escape($Estate))_" })
   if (-not $mySites) { Write-Host '  none found.' }
   foreach ($s in $mySites) {
-    try { Remove-PnPTenantSite -Url $s.Url -Force -ErrorAction SilentlyContinue; Write-Host "  removed $($s.Url -replace '.*/personal/','')" } catch { }
-    try { Remove-PnPTenantDeletedSite -Identity $s.Url -Force -ErrorAction SilentlyContinue } catch { }
+    $name = $s.Url -replace '.*/personal/', ''
+    $r = Remove-LabSite $s.Url
+    if ($r.State -eq 'gone') { Write-Host "  removed and purged $name" }
+    else {
+      Write-Warning "  $name is still $($r.State): $($r.Reason)"
+      if ("$($r.Reason)" -match 'not resolved') {
+        Write-Warning "    Its owner account is already purged, so SharePoint can't delete it. It is deleted with the user, after the tenant's OneDrive retention period (30 days by default)."
+      }
+    }
   }
 } else {
-  Write-Host "SKIP SharePoint sites + maker OneDrives (no PnP app/cert). Delete the sites' M365 groups (mailNickname $($siteSlugs -join ', ')) or pass -PnpCertPfx."
+  Write-Host "SKIP SharePoint sites + maker OneDrives (no PnP app/cert: export ENTRAID_APP_ID, HALCOURT_PNP_CERT_PFX and HALCOURT_PNP_CERT_PW, or keep setup/pnp-app.local.{json,pfx}). Delete the sites' M365 groups (mailNickname $($siteSlugs -join ', ')) by hand."
 }
 
 # --- 3) the three estate environments (Dataverse/agents/connections go with them) + DLP + billing -------
