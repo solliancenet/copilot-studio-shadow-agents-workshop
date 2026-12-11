@@ -242,14 +242,18 @@ if (Connect-LabPnpAdmin $DomainSuffix $PnpClientId $PnpCertPfx $PnpCertPw) {
   # Attendee OneDrives go in 07_provision_lab_users.ps1 -Destroy (Phase 9 step 2), before those accounts are
   # deleted.
   Write-Host "Removing this estate's maker OneDrives..."
-  $mySites = @(Get-PnPTenantSite -IncludeOneDriveSites -Filter "Url -like '-my.sharepoint.com/personal/'" -ErrorAction SilentlyContinue |
-               Where-Object { $_.Url -match "_$([regex]::Escape($Estate))_" })
+  # The recycle bin too: a re-run has to find a OneDrive that an earlier run deleted but couldn't purge.
+  $mySites = @(@(Get-PnPTenantSite -IncludeOneDriveSites -Filter "Url -like '-my.sharepoint.com/personal/'" -ErrorAction SilentlyContinue) +
+               @(Get-PnPTenantDeletedSite -IncludePersonalSite -ErrorAction SilentlyContinue | Where-Object { $_.Url -like '*-my.sharepoint.com/personal/*' }) |
+               Where-Object { $_.Url -match "_$([regex]::Escape($Estate))_" } | Sort-Object Url -Unique)
   if (-not $mySites) { Write-Host '  none found.' }
+  $stuckOneDrives = @()
   foreach ($s in $mySites) {
     $name = $s.Url -replace '.*/personal/', ''
-    $r = Remove-LabSite $s.Url
+    $r = Remove-LabOneDrive $s.Url
     if ($r.State -eq 'gone') { Write-Host "  removed and purged $name" }
     else {
+      $stuckOneDrives += $s.Url
       Write-Warning "  $name is still $($r.State): $($r.Reason)"
       if ("$($r.Reason)" -match 'not resolved') {
         Write-Warning "    Its owner account is already purged, so SharePoint can't delete it. It is deleted with the user, after the tenant's OneDrive retention period (30 days by default)."
@@ -303,7 +307,11 @@ elseif ($pol = $all.value | Where-Object { $_.displayName -eq $dlp } | Select-Ob
 # --- 4) personas + groups (opt-in) ---------------------------------------------------------------------
 if ($RemovePersonas) {
   Write-Host "Removing this estate's personas and groups..."
+  $keptOwners = @()
   foreach ($u in @((Graph GET "users?`$filter=endsWith(userPrincipalName,'.$Estate@$DomainSuffix')&`$select=id,userPrincipalName&`$count=true" $null -Eventual).value)) {
+    # Keep the owner of a OneDrive that isn't gone (step 2): with the account purged, nothing can finish it.
+    $drive = Get-LabOneDriveUrl $u.userPrincipalName
+    if ($stuckOneDrives | Where-Object { $_ -like "$drive*" }) { $keptOwners += $u.userPrincipalName; continue }
     Write-Host "  user $($u.userPrincipalName)"; Graph DELETE "users/$($u.id)" $null | Out-Null
   }
   # security groups (<name>-<estate>) AND the M365 site groups (mailNickname <slug>-<estate>)
@@ -333,5 +341,8 @@ if ($RemoveShared) {
 Write-Host ""
 Write-Host "Teardown of estate '$Estate' complete (environments delete asynchronously - allow a few minutes)."
 Write-Host "Azure (Phase 1) kept: it is shared by every estate. Only its owner removes it, after the last estate (RUNBOOK Phase 9)."
+if ($keptOwners) {
+  Write-Warning "KEPT $($keptOwners -join ', '): their OneDrives aren't gone yet. Re-run this command in an hour; it removes the OneDrives, then the accounts."
+}
 if (-not $RemovePersonas) { Write-Host "Personas/groups kept - pass -RemovePersonas to remove them." }
 if (-not $RemoveShared)   { Write-Host "Shared authors group + PnP app kept - pass -RemoveShared to remove them." }

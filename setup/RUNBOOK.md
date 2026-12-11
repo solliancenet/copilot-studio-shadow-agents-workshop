@@ -1148,7 +1148,9 @@ Before you start:
 
 2. **Delete the attendee accounts and their handout.** The script removes each attendee's OneDrive, then
    deletes and purges the accounts ([ADR-0026](../reference/adr/0026-attendee-teardown-purges.md)). The
-   OneDrives go first because SharePoint refuses to delete one whose owner is already purged.
+   OneDrives go first because SharePoint refuses to delete one whose owner is already purged. A `KEPT` warning
+   names any account it left because its OneDrive isn't gone yet: those accounts can still sign in, so re-run
+   the command in an hour.
 
    ```bash
    pwsh setup/scripts/07_provision_lab_users.ps1 -Destroy
@@ -1205,6 +1207,9 @@ Before you start:
      caught up with the group deletion yet. Within the hour it moves the site to the recycle bin by itself;
      purge it there with the command the warning prints, or the next build lands on `<site>9`
      ([the errata](../reference/runbook-errata.md#teardown--sharepoint-lags-the-group-deletion-and-the-old-messages-hid-it)).
+   - A OneDrive can take 10 minutes. If one still isn't gone, the script keeps its owner's account and names it
+     in a `KEPT` warning; re-run the command in an hour to finish both
+     ([the errata](../reference/runbook-errata.md#teardown--a-onedrive-delete-outlasts-the-script-and-its-purge-then-silently-does-nothing)).
    - Environments delete in the background, over a few minutes.
    - It keeps Phase 0 (the tenant and the Conditional Access baseline), the default environment, the
      shared Azure deployment and the other shared pieces.
