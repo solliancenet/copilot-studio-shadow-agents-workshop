@@ -39,7 +39,7 @@ def sign_in(page, upn, password, timeout_s=180):
     while time.time() < deadline:
         page.wait_for_timeout(1500)
         host = re.sub(r"^https?://([^/]+).*", r"\1", page.url)
-        if "login.microsoftonline.com" in host: saw_login = True
+        if host == "login.microsoftonline.com": saw_login = True
         t = body(page)[:2000]
         if saw_login and host == "copilotstudio.microsoft.com" and not page.locator("input[name=loginfmt]:visible").count():
             page.wait_for_timeout(4000); return True

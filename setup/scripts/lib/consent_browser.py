@@ -30,8 +30,12 @@ def get_code(upn: str, password: str, consent_url: str, timeout_s: int = 120) ->
         def on_request(r):
             # Entra's own auth code (1.A...) passes through the consent service first; the connection code
             # is short and alphanumeric. Capture only that one.
-            if "consent.azure-apim.net" in r.url and "code=" in r.url:
-                v = urllib.parse.parse_qs(urllib.parse.urlparse(r.url).query).get("code", [""])[0]
+            # Match the consent service's HOST (global.consent.azure-apim.net), not text anywhere in the URL:
+            # sign-in redirects carry that host inside their redirect_uri parameter.
+            u = urllib.parse.urlparse(r.url)
+            host = (u.hostname or "").lower()
+            if host == "consent.azure-apim.net" or host.endswith(".consent.azure-apim.net"):
+                v = urllib.parse.parse_qs(u.query).get("code", [""])[0]
                 if re.fullmatch(r"[A-Za-z0-9\-\.]{3,64}", v):
                     code["v"] = v
 
