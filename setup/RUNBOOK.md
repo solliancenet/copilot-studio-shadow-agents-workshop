@@ -465,6 +465,9 @@ A tenant holds three estates, with fixed ids ([ADR-0032](../reference/adr/0032-d
    ```
 
    - It reuses your `az` sign-in and finds `Claims-Test-<estate>` itself.
+   - Right after Phase 3 it can sit retrying `svc-claims` (*instanceNotFound*, then `0x80048d35`) for 15 minutes
+     or more while the new environment catches up. Let it run
+     ([errata](../reference/runbook-errata.md#phase-5--a-new-claims-test-refuses-svc-claims-for-about-15-minutes-2026-10-21)).
    - The role assignment must read as done. **PENDING** means `svc-claims.<estate>` has no licence
      ([ADR-0018](../reference/adr/0018-svc-claims-licensed-e5.md)): re-run Phase 2 step 1, which licenses
      it, then re-run this step.

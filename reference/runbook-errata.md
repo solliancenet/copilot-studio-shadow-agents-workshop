@@ -807,6 +807,26 @@ A freshly provisioned Dataverse environment fails metadata writes transiently wh
 `04_provision_dataverse.ps1` now retries both with backoff (up to ~12 attempts), instead of needing the whole
 script re-run to inch one step further each time.
 
+### Phase 5 · a new Claims-Test refuses `svc-claims` for about 15 minutes (2026-10-21)
+
+**Symptom.** On a greenfield rebuild, `04_provision_dataverse.ps1` failed adding `svc-claims`: `addUser`
+answered *instanceNotFound* for about 15 minutes after Phase 3 created Claims-Test. Once the user record
+existed, the role assignment failed with `0x80048d35` (the user is disabled).
+**Evidence.** The same call for the same account succeeded unchanged later, and the account was licensed and
+enabled in Entra throughout: Dataverse was behind, not the account.
+**Fix.** The script retries `addUser` on *instanceNotFound* (30 s, up to 25 minutes), waits up to five minutes
+for the user record, and retries the role on `0x80048d35` (30 s, up to 10 minutes).
+**Don't create the user by hand.** That day's workaround, a Web API POST to `systemusers`, produced a user
+holding the **Salesperson** role. No other account had it, and it showed in every `svc-claims` roles view until
+it was removed by hand.
+
+### Phase 5b · auditing fails while a new environment is still publishing (2026-10-21)
+
+**Symptom.** `04b_provision_audit.ps1`, run minutes after Phase 3 created Claims-Test, failed with `0x80071151`:
+*"Cannot start ... [EntityCustomization] because there is another [PublishAll] running"*.
+**Evidence.** The environment runs its own PublishAll after creation; a later re-run of the script passed.
+**Fix.** The script retries that one error (30 s, up to 10 minutes). Any other error still stops it.
+
 ### Phase 6 · fresh-environment and re-run robustness
 
 The agent engine needed six fixes before a greenfield run completed all ten agents:
