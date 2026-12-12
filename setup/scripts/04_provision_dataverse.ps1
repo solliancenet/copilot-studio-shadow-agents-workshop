@@ -254,19 +254,24 @@ if (-not $svc) {
   try {
     # A brand-new environment can have its Dataverse URL before the user-sync service knows the instance:
     # addUser then answers "Requested instance ... not found" (instanceNotFound) - seen about 6 minutes after
-    # Phase 3 created Claims-Test-stu01 (2026-10-22). Wait that out; any other error stops here as before.
+    # Phase 3 created Claims-Test-stu01 (2026-10-22), and for about 15 minutes on the 2026-10-21 rebuild. Wait
+    # up to 25 minutes; any other error stops here as before.
     for ($i = 1; ; $i++) {
       try {
         Invoke-AzRest POST "$bap/providers/Microsoft.BusinessAppPlatform/scopes/admin/environments/$($claimsEnv.name)/addUser?api-version=2020-10-01" `
           'https://service.powerapps.com/' @{ ObjectId = $svcOid } | Out-Null
         break
       } catch {
-        if ("$_" -notmatch 'instanceNotFound' -or $i -ge 10) { throw }
-        Write-Host "  environment not yet known to user sync (instanceNotFound) - retrying in 30s ($i/10)"
+        if ("$_" -notmatch 'instanceNotFound' -or $i -gt 50) { throw }
+        Write-Host "  environment not yet known to user sync (instanceNotFound) - retrying in 30s ($i/50)"
         Start-Sleep 30
       }
     }
-    $svc = (Invoke-Dv GET "systemusers?`$select=systemuserid&`$filter=domainname eq '$svcUpn'").value | Select-Object -First 1
+    # addUser is asynchronous: give the user record up to five minutes to appear.
+    for ($i = 0; -not $svc -and $i -le 20; $i++) {
+      if ($i) { Start-Sleep 15 }
+      $svc = (Invoke-Dv GET "systemusers?`$select=systemuserid&`$filter=domainname eq '$svcUpn'").value | Select-Object -First 1
+    }
   } catch {
     if ("$_" -notmatch 'userNotLicensed') { throw }
     $svcUnlicensed = $true
@@ -279,7 +284,17 @@ if ($svc) {
   $current = (Invoke-Dv GET "systemusers($($svc.systemuserid))/systemuserroles_association?`$select=roleid").value
   if ($current.roleid -contains $roleId) { Write-Host "  Role already assigned to $svcUpn." }
   else {
-    Invoke-Dv POST "systemusers($($svc.systemuserid))/systemuserroles_association/`$ref" @{ '@odata.id' = "$api/roles($roleId)" } | Out-Null
+    # A user synced moments ago can still read as disabled (0x80048d35) until Entra's state reaches Dataverse.
+    for ($i = 1; ; $i++) {
+      try {
+        Invoke-Dv POST "systemusers($($svc.systemuserid))/systemuserroles_association/`$ref" @{ '@odata.id' = "$api/roles($roleId)" } | Out-Null
+        break
+      } catch {
+        if ("$_" -notmatch '0x80048d35' -or $i -gt 20) { throw }
+        Write-Host "  Dataverse still reads $svcUpn as disabled (0x80048d35) - retrying in 30s ($i/20)"
+        Start-Sleep 30
+      }
+    }
     Write-Host "  Assigned '$OverBroadRoleName' to $svcUpn."
   }
   $assigned = $true
